@@ -3700,6 +3700,8 @@ async function checkAndApplyHotfix(manager, projectRoot) {
         changed.push(rel);
     }
     if (!changed.length) return result;
+    const isBackendHotfix = rel => rel === "run.py" || rel.startsWith("backend/");
+    changed.sort((a, b) => Number(isBackendHotfix(b)) - Number(isBackendHotfix(a)));
     console.log(`[Hotfix] 发现 ${changed.length} 个差异文件，开始同步…`);
 
     // 3. 逐个下载：写入临时文件 → 校验哈希 → 备份上一代 → 原子覆盖

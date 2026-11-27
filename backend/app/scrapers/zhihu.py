@@ -12,6 +12,27 @@ from app.cleaners.html_cleaner import clean_html_content
 from app.config import DEFAULT_HEADERS
 from app.core.zhihu_auth import get_saved_zhihu_cookies
 
+
+def _created_timestamp(item: Dict[str, Any]) -> int:
+    value = item.get("created") or item.get("created_time") or item.get("createdTime") or 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _format_zhihu_timestamp(value: Any) -> str:
+    try:
+        timestamp = int(value or 0)
+        if timestamp <= 0:
+            return ""
+        return datetime.datetime.fromtimestamp(
+            timestamp, datetime.timezone(datetime.timedelta(hours=8))
+        ).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
 def _resolve_author_sync(url: str, cookies: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
     """在工作线程中同步解析单篇文章作者"""
     import time
@@ -154,6 +175,22 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
             page = context.new_page()
             page.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
 
+            created_times: Dict[str, int] = {}
+
+            def _capture_list_response(response):
+                if "/api/v4/members/" not in response.url or not re.search(r"/(?:articles|answers|pins)(?:\?|$)", response.url):
+                    return
+                try:
+                    for item in (response.json() or {}).get("data", []):
+                        item_id = item.get("id")
+                        timestamp = _created_timestamp(item)
+                        if item_id and timestamp:
+                            created_times[str(item_id)] = timestamp
+                except Exception:
+                    pass
+
+            page.on("response", _capture_list_response)
+
             # 先加载博主主页，激活浏览器会话与安全签名。
             # 注意：知乎首页加载完还会触发一次客户端整页刷新（会话激活），
             # 盲睡 1.5 秒常正好撞上刷新中途——此时 document.body 为 null、
@@ -228,6 +265,18 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                     // 文章/回答维持旧的"链接必须有文本"过滤（排除无效卡片）；
                     // 想法的链接文本是时间文字、且我们不留标题，不做此限制
                     if (type !== 'pin' && !t) return;
+                    let timestamp = 0;
+                    try {
+                        const initial = document.querySelector('#js-initialData');
+                        const state = initial ? JSON.parse(initial.innerText) : null;
+                        const entities = state?.initialState?.entities || {};
+                        const pathParts = href.split('/');
+                        const idIndex = pathParts.findIndex(part => part === 'p' || part === 'answer' || part === 'pin');
+                        const entityId = idIndex >= 0 ? pathParts[idIndex + 1] : '';
+                        const group = type === 'article' ? entities.articles : (type === 'answer' ? entities.answers : entities.pins);
+                        const entity = entityId && group ? group[entityId] : null;
+                        timestamp = entity?.created || entity?.created_time || entity?.createdTime || 0;
+                    } catch(e) {}
                     const timeEl = card.querySelector('.ContentItem-time');
                     // 想法卡片没有标题（链接本身就是"发布于 xx"的时间文字），
                     // 从卡片的折叠正文里取第一句作为标题，让检索清单阶段就能
@@ -251,15 +300,23 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                         const vm = (voteEl.innerText || '').replace(/,/g, '').match(/(\\d+(?:\\.\\d+)?)\\s*(万)?/);
                         votes = vm ? Math.round(parseFloat(vm[1]) * (vm[2] === '万' ? 10000 : 1)) : 0;
                     }
-                    out[href] = { url: href, title: type === 'pin' ? pinTitle : t, type: type, time: timeEl ? (timeEl.innerText || '').trim() : '', votes: votes };
+                    out[href] = { url: href, title: type === 'pin' ? pinTitle : t, type: type, time: timeEl ? (timeEl.innerText || '').trim() : '', timestamp: timestamp, votes: votes };
                 });
                 return Object.values(out);
             }'''
 
             def _extract_time(raw_text):
                 """从「发布于 2026-09-08 22:45:49」这类文本里提取时间字符串"""
-                m = re.search(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?", raw_text or "")
+                raw_text = re.sub(r"编辑于\s*\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?", "", raw_text or "")
+                m = re.search(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?", raw_text)
                 return m.group(0).replace("T", " ") if m else ""
+
+            def _item_publish_time(item, item_id):
+                return (
+                    _format_zhihu_timestamp(created_times.get(str(item_id)))
+                    or _format_zhihu_timestamp(item.get("timestamp"))
+                    or _extract_time(item.get("time"))
+                )
 
             def _norm_article_url(u):
                 """统一文章 URL 主机名：www.zhihu.com/p/x 与 zhuanlan.zhihu.com/p/x 视为同一篇"""
@@ -438,7 +495,7 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                     "id": art_id or u,
                     "url": u,
                     "title": "【文章】" + (r.get("title") or f"知乎文章_{art_id}"),
-                    "publish_time": _extract_time(r.get("time")),
+                    "publish_time": _item_publish_time(r, art_id),
                     "content_html": "",
                     "excerpt": "",
                     "like_count": r.get("votes"),
@@ -477,7 +534,7 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                     "id": ans_id or u,
                     "url": u,
                     "title": "【回答】" + (r.get("title") or f"回答_{ans_id}"),
-                    "publish_time": _extract_time(r.get("time")),
+                    "publish_time": _item_publish_time(r, ans_id),
                     "content_html": "",
                     "excerpt": "",
                     "like_count": r.get("votes"),
@@ -525,7 +582,7 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                     "id": pin_id or u,
                     "url": u,
                     "title": "【想法】" + (pin_head or f"想法_{pin_id}"),
-                    "publish_time": _extract_time(r.get("time")),
+                    "publish_time": _item_publish_time(r, pin_id),
                     "content_html": "",
                     "excerpt": "",
                     "content_type": "pin"  # 知乎想法（短内容）
@@ -580,6 +637,7 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                 # 专栏归属映射：key=文章 URL, value=该文章所属的专栏名列表
                 # 注意：「文章」是全量集合，专栏只是文章的归类标签（一篇文章可属于多个专栏）
                 column_map: Dict[str, List[str]] = {}
+                column_times: Dict[str, int] = {}
                 for ci, slug in enumerate(list(slugs), 1):
                     if not slug:
                         continue
@@ -632,7 +690,11 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                             break
                         for a in col_items:
                             au = a.get("url") or f"https://zhuanlan.zhihu.com/p/{a.get('id')}"
-                            column_map.setdefault(_norm_article_url(au), []).append(col_title)
+                            norm_url = _norm_article_url(au)
+                            column_map.setdefault(norm_url, []).append(col_title)
+                            timestamp = _created_timestamp(a)
+                            if timestamp:
+                                column_times[norm_url] = timestamp
                         col_paging = (col_articles or {}).get("paging", {})
                         if col_paging.get("is_end", True):
                             break
@@ -680,6 +742,8 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                         # 去重后拼接（一篇文章可能同时被收入多个专栏）
                         art["column_title"] = "、".join(dict.fromkeys(col_hits))
                         marked += 1
+                    if art.get("content_type") == "article" and not art.get("publish_time"):
+                        art["publish_time"] = _format_zhihu_timestamp(column_times.get(_norm_article_url(art.get("url") or "")))
                 print(f"[知乎] 专栏映射完成，共为 {marked} 篇文章标注专栏归属")
 
                 # 补全：专栏里存在、但主页「文章」Tab 滚动加载时漏掉的文章，
@@ -695,7 +759,7 @@ def _scrape_user_all_content_sync(url_token: str, author_name: str, cookies: Opt
                         "id": art_id or art_url,
                         "url": art_url,
                         "title": "【文章】知乎文章_" + art_id,
-                        "publish_time": "",
+                        "publish_time": _format_zhihu_timestamp(column_times.get(art_url)),
                         "content_html": "",
                         "excerpt": "",
                         "content_type": "article",
@@ -1060,13 +1124,7 @@ class ZhihuScraper(BaseScraper):
                     title = item.get("title", "")
                     url = item.get("url", "") or f"https://zhuanlan.zhihu.com/p/{article_id}"
                             
-                    created_time = item.get("created", 0) or item.get("created_time", 0)
-                    publish_time = ""
-                    if created_time:
-                        try:
-                            publish_time = datetime.datetime.fromtimestamp(int(created_time)).strftime("%Y-%m-%d %H:%M:%S")
-                        except Exception:
-                            pass
+                    publish_time = _format_zhihu_timestamp(_created_timestamp(item))
                             
                     articles.append({
                         "id": article_id or url,
